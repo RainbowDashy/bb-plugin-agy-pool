@@ -14,7 +14,13 @@ import {
   parseOAuthRedirectInput,
   type PendingLoginSession,
 } from "./lib/oauth.js";
-import { CloudCodeProxy } from "./lib/proxy.js";
+import {
+  hostContract,
+  hostSignals,
+  type HostAccountCredential,
+  type HostCredentialsSnapshot,
+} from "./lib/host-contract.js";
+import type { ProxyRequestRecord, ProxyStatus } from "./lib/proxy.js";
 import { QuotaTracker } from "./lib/usage.js";
 import { AccountVault } from "./lib/vault.js";
 
@@ -142,12 +148,149 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const vault = new AccountVault(bb);
-  const proxy = new CloudCodeProxy(bb, vault);
   const quotaTracker = new QuotaTracker(vault);
+  const hostClient = bb.hosts.experimental_client({
+    contract: hostContract,
+    experimental_signals: hostSignals,
+  });
 
-  await proxy.start();
-
+  const hostProxies = new Map<string, { port: number; secret: string }>();
+  const inflightEnsure = new Map<string, Promise<{ port: number; secret: string }>>();
+  let requestCount = 0;
+  let lastRequest: ProxyRequestRecord | null = null;
   let pendingLogin: (PendingLoginSession & { error: string | null }) | null = null;
+
+  function buildProxyStatus(): ProxyStatus {
+    const firstProxy = hostProxies.values().next().value;
+    return {
+      listening: hostProxies.size > 0,
+      port: firstProxy?.port ?? null,
+      requestCount,
+      lastRequest,
+    };
+  }
+
+  async function buildCredentialsSnapshot(
+    forceRefreshAccountId?: string,
+  ): Promise<HostCredentialsSnapshot> {
+    const state = await vault.getState();
+    const settled = await Promise.all(
+      state.accounts.map(async (account): Promise<HostAccountCredential | null> => {
+        try {
+          const { accessToken, expiresAtMs } = await vault.getAccessTokenWithExpiry(
+            account.id,
+            forceRefreshAccountId === account.id,
+          );
+          return {
+            id: account.id,
+            email: account.email,
+            projectId: account.projectId,
+            accessToken,
+            expiresAtMs,
+          };
+        } catch (err) {
+          bb.log.warn(
+            `Could not refresh token for ${account.email}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return null;
+        }
+      }),
+    );
+
+    return {
+      activeAccountId: state.activeAccountId,
+      threadOverrides: state.threadOverrides,
+      accounts: settled.filter((a): a is HostAccountCredential => a !== null),
+    };
+  }
+
+  async function syncHosts(targetHostIds?: string[], forceRefreshAccountId?: string): Promise<void> {
+    const hosts = targetHostIds ?? Array.from(hostProxies.keys());
+    if (hosts.length === 0) return;
+    const snapshot = await buildCredentialsSnapshot(forceRefreshAccountId);
+    await Promise.allSettled(
+      hosts.map(async (hostId) => {
+        try {
+          await hostClient.call("syncCredentials", { snapshot }, { hostId });
+        } catch (err) {
+          hostProxies.delete(hostId);
+          bb.log.warn(
+            `Failed to sync credentials to host ${hostId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }),
+    );
+  }
+
+  async function ensureHostProxy(hostId: string): Promise<{ port: number; secret: string }> {
+    const cached = hostProxies.get(hostId);
+    if (cached) {
+      return cached;
+    }
+    const inflight = inflightEnsure.get(hostId);
+    if (inflight) {
+      return inflight;
+    }
+    const promise = (async () => {
+      try {
+        const snapshot = await buildCredentialsSnapshot();
+        const result = await hostClient.call("ensureProxy", { snapshot }, { hostId });
+        hostProxies.set(hostId, result);
+        bb.log.info(`Host proxy listening on ${hostId} (127.0.0.1:${result.port})`);
+        return result;
+      } finally {
+        inflightEnsure.delete(hostId);
+      }
+    })();
+    inflightEnsure.set(hostId, promise);
+    return promise;
+  }
+
+  function buildCloudCodeUrl(
+    endpoint: { port: number; secret: string },
+    threadId: string | null,
+  ): string {
+    if (threadId) {
+      return `http://127.0.0.1:${endpoint.port}/t/${encodeURIComponent(threadId)}/${endpoint.secret}`;
+    }
+    return `http://127.0.0.1:${endpoint.port}/host/${endpoint.secret}`;
+  }
+
+  const unsubscribeWorkerExit = hostClient.experimental_onWorkerExit(({ hostId }) => {
+    hostProxies.delete(hostId);
+  });
+
+  const unsubscribeTokenRefresh = hostClient.experimental_onSignal(
+    "tokenRefreshNeeded",
+    ({ hostId, payload }) => {
+      void syncHosts([hostId], payload.accountId);
+    },
+  );
+
+  const unsubscribeRequestRecorded = hostClient.experimental_onSignal(
+    "requestRecorded",
+    ({ payload }) => {
+      requestCount += 1;
+      lastRequest = {
+        at: payload.at,
+        threadId: payload.threadId,
+        accountId: payload.accountId,
+        accountEmail: payload.accountEmail,
+        path: payload.path,
+        model: payload.model,
+        status: payload.status,
+      };
+      if (payload.accountId && payload.discoveredProjectId) {
+        void vault.updateProjectId(payload.accountId, payload.discoveredProjectId);
+      }
+    },
+  );
+
+  // Proactively keep short-lived access tokens fresh on all active host workers.
+  const refreshTimer = setInterval(() => {
+    void syncHosts();
+  }, 15 * 60_000);
+  refreshTimer.unref?.();
 
   function notifyChanged(): void {
     bb.realtime.publish(STATE_CHANGED_CHANNEL, { at: Date.now() });
@@ -177,6 +320,7 @@ export default async function plugin(bb: BbPluginApi) {
     closePendingLogin();
     // Pre-fetch quota in background so UI updates immediately.
     void quotaTracker.getQuota(account, true).then(() => notifyChanged());
+    void syncHosts();
     notifyChanged();
     return account;
   }
@@ -206,7 +350,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...a,
         quota: quotaTracker.getCached(a.id),
       })),
-      proxy: proxy.getStatus(),
+      proxy: buildProxyStatus(),
       pendingLogin: pendingLogin
         ? {
             id: pendingLogin.id,
@@ -219,33 +363,47 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  // Contribute CLOUD_CODE_URL to antigravity-plus (and optionally acp-antigravity).
-  bb.providers.experimental_contributeEnv("antigravity-plus", async ({ threadId }) => {
+  async function contributeCloudCodeEnv(
+    hostId: string,
+    threadId: string | null,
+    reason: string,
+  ) {
+    try {
+      const endpoint = await ensureHostProxy(hostId);
+      return [
+        {
+          name: "CLOUD_CODE_URL",
+          value: buildCloudCodeUrl(endpoint, threadId),
+          reason,
+        },
+      ];
+    } catch (err) {
+      bb.log.warn(
+        `Could not start Agy Pool proxy on host ${hostId}; falling back to native agy login: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return [];
+    }
+  }
+
+  // Contribute per-host CLOUD_CODE_URL to antigravity-plus (and optionally acp-antigravity).
+  bb.providers.experimental_contributeEnv("antigravity-plus", async ({ hostId, threadId }) => {
     const { enabled } = await settings.get();
     if (!enabled) return [];
-    const url = proxy.buildCloudCodeUrl(threadId);
-    if (!url) return [];
-    return [
-      {
-        name: "CLOUD_CODE_URL",
-        value: url,
-        reason: "Route Antigravity Provider + requests through Agy Pool",
-      },
-    ];
+    return contributeCloudCodeEnv(
+      hostId,
+      threadId,
+      "Route Antigravity Provider + requests directly to Google via host Agy Pool proxy",
+    );
   });
 
-  bb.providers.experimental_contributeEnv("acp-antigravity", async ({ threadId }) => {
+  bb.providers.experimental_contributeEnv("acp-antigravity", async ({ hostId, threadId }) => {
     const { enabled, includeBuiltinAntigravity } = await settings.get();
     if (!enabled || !includeBuiltinAntigravity) return [];
-    const url = proxy.buildCloudCodeUrl(threadId);
-    if (!url) return [];
-    return [
-      {
-        name: "CLOUD_CODE_URL",
-        value: url,
-        reason: "Route built-in Antigravity ACP requests through Agy Pool",
-      },
-    ];
+    return contributeCloudCodeEnv(
+      hostId,
+      threadId,
+      "Route built-in Antigravity ACP requests directly to Google via host Agy Pool proxy",
+    );
   });
 
   // Publish per-account quotas into BB's native Usage dashboard.
@@ -253,7 +411,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Clean up thread overrides when threads are deleted.
   bb.events.on("thread.deleted", ({ thread }) => {
-    void vault.clearThreadOverride(thread.id).then(() => notifyChanged());
+    void vault.clearThreadOverride(thread.id).then(() => {
+      void syncHosts();
+      notifyChanged();
+    });
   });
 
   settings.onChange(() => {
@@ -261,8 +422,12 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    clearInterval(refreshTimer);
+    unsubscribeWorkerExit();
+    unsubscribeTokenRefresh();
+    unsubscribeRequestRecorded();
     closePendingLogin();
-    proxy.stop();
+    hostProxies.clear();
   });
 
   // Frontend RPCs
@@ -294,6 +459,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     account_use: async ({ accountId, threadId }) => {
       await vault.setActiveAccount(accountId, threadId);
+      await syncHosts();
       notifyChanged();
       return buildStateView();
     },
@@ -306,6 +472,7 @@ export default async function plugin(bb: BbPluginApi) {
       const removed = await vault.removeAccount(accountId);
       if (removed) {
         quotaTracker.invalidate(removed.id);
+        await syncHosts();
         notifyChanged();
       }
       return { removed: removed !== null };
@@ -340,7 +507,7 @@ export default async function plugin(bb: BbPluginApi) {
             const active = view.accounts.find((a) => a.id === view.activeAccountId);
             const lines = [
               `Routing: ${view.enabled ? "enabled" : "disabled"}`,
-              `Proxy: ${view.proxy.listening ? `127.0.0.1:${view.proxy.port}` : "stopped"} (${view.proxy.requestCount} requests)`,
+              `Proxy: ${view.proxy.listening ? `${hostProxies.size} host proxy(s) active` : "idle (starts on first request)"} (${view.proxy.requestCount} requests)`,
               `Active account: ${active ? `${active.label} <${active.email}> (${active.id})` : "native agy login (pass-through)"}`,
               `Stored accounts: ${view.accounts.length}`,
             ];
@@ -449,6 +616,7 @@ export default async function plugin(bb: BbPluginApi) {
               });
             }
             quotaTracker.invalidate(removed.id);
+            await syncHosts();
             notifyChanged();
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify({ removed }, null, 2)}\n` };
@@ -486,6 +654,7 @@ export default async function plugin(bb: BbPluginApi) {
                 hint: "Run `bb agy-pool account list` to see available accounts, or pass `native`.",
               });
             }
+            await syncHosts();
             notifyChanged();
             if (options.json) {
               return { exitCode: 0, stdout: `${JSON.stringify(nextState, null, 2)}\n` };

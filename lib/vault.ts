@@ -57,7 +57,7 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 
 export class AccountVault {
   private readonly tokensPath: string;
-  private readonly inflightRefresh = new Map<string, Promise<string>>();
+  private readonly inflightRefresh = new Map<string, Promise<{ accessToken: string; expiresAtMs: number }>>();
   private stateCache: PoolState | null = null;
   private tokensCache: TokenFile | null = null;
 
@@ -289,6 +289,14 @@ export class AccountVault {
   }
 
   async getAccessToken(accountId: string, forceRefresh = false): Promise<string> {
+    const { accessToken } = await this.getAccessTokenWithExpiry(accountId, forceRefresh);
+    return accessToken;
+  }
+
+  async getAccessTokenWithExpiry(
+    accountId: string,
+    forceRefresh = false,
+  ): Promise<{ accessToken: string; expiresAtMs: number }> {
     const tokenFile = this.readTokensFile();
     const entry = tokenFile.tokens[accountId];
     if (!entry?.refreshToken) {
@@ -301,7 +309,7 @@ export class AccountVault {
       typeof entry.expiresAtMs === "number" &&
       entry.expiresAtMs - Date.now() > ACCESS_TOKEN_REFRESH_MARGIN_MS
     ) {
-      return entry.accessToken;
+      return { accessToken: entry.accessToken, expiresAtMs: entry.expiresAtMs };
     }
 
     const existing = this.inflightRefresh.get(accountId);
@@ -317,7 +325,7 @@ export class AccountVault {
           expiresAtMs: refreshed.expiresAtMs,
         };
         this.writeTokensFile(latestFile);
-        return refreshed.accessToken;
+        return { accessToken: refreshed.accessToken, expiresAtMs: refreshed.expiresAtMs };
       } finally {
         this.inflightRefresh.delete(accountId);
       }
