@@ -165,9 +165,28 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
   const [labelInput, setLabelInput] = useState("");
   const [redirectInput, setRedirectInput] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
-  const handleStartLogin = async (event?: FormEvent) => {
-    event?.preventDefault();
+  const copyText = useCallback(async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+    }
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 2000);
+  }, []);
+
+  const handleStartLogin = async (options?: { openWindow?: boolean; copyToClipboard?: boolean }) => {
+    const openWindow = options?.openWindow ?? true;
+    const copyToClipboard = options?.copyToClipboard ?? false;
     setBusy(true);
     setError(null);
     try {
@@ -177,13 +196,23 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
         trimmedLabel ? { label: trimmedLabel } : {},
       );
       setLabelInput("");
-      window.open(login.authUrl, "_blank", "noopener,noreferrer");
+      if (copyToClipboard) {
+        await copyText(login.authUrl);
+      }
+      if (openWindow) {
+        window.open(login.authUrl, "_blank", "noopener,noreferrer");
+      }
       refetch();
     } catch (cause) {
       report(cause);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleStartLoginSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    void handleStartLogin({ openWindow: true, copyToClipboard: false });
   };
 
   const handleCompleteLogin = async (event: FormEvent) => {
@@ -293,7 +322,7 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
       {/* Add account / pending OAuth flow */}
       <div className="rounded-lg border border-border bg-card p-4">
         {!state?.pendingLogin ? (
-          <form onSubmit={handleStartLogin} className="flex flex-wrap items-center gap-2">
+          <form onSubmit={handleStartLoginSubmit} className="flex flex-wrap items-center gap-2">
             <Input
               value={labelInput}
               onChange={(e) => setLabelInput(e.target.value)}
@@ -304,6 +333,15 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
             <Button type="submit" disabled={busy}>
               <Icon name="Plus" className="mr-1.5 size-4" />
               Add Google account
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void handleStartLogin({ openWindow: false, copyToClipboard: true })}
+            >
+              <Icon name="Copy" className="mr-1.5 size-4" />
+              Copy sign-in link
             </Button>
           </form>
         ) : (
@@ -317,15 +355,24 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">
-              Sign in on Google&apos;s page. It will redirect to{" "}
-              <code className="rounded bg-muted px-1">antigravity.google/oauth-callback</code> and
-              show an authorization code—paste that code (or the full redirected URL) below.
+              Open or share the sign-in link below. After signing in on Google&apos;s page, it will
+              redirect to <code className="rounded bg-muted px-1">antigravity.google/oauth-callback</code>{" "}
+              and show an authorization code—paste that code (or the full redirected URL) below.
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" asChild>
                 <a href={state.pendingLogin.authUrl} target="_blank" rel="noopener noreferrer">
                   Open Google sign-in
                 </a>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void copyText(state.pendingLogin!.authUrl)}
+              >
+                <Icon name={copiedLink ? "Check" : "Copy"} className="mr-1.5 size-3.5" />
+                {copiedLink ? "Copied!" : "Copy link"}
               </Button>
             </div>
             {state.pendingLogin.error && (
@@ -414,7 +461,7 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
             Proxy:{" "}
             {state.proxy.listening
               ? `127.0.0.1:${state.proxy.port} · ${state.proxy.requestCount} reqs`
-              : "stopped"}
+              : "ready (starts on first request)"}
           </span>
           {state.proxy.lastRequest && (
             <span className="truncate font-mono">
