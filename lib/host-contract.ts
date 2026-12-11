@@ -27,6 +27,8 @@ export const hostContract = defineRpcContract({
     input: z
       .object({
         snapshot: hostCredentialsSnapshotSchema,
+        preferredPort: z.number().int().min(1).max(65535).optional(),
+        secret: z.string().min(16).optional(),
       })
       .strict(),
     output: z

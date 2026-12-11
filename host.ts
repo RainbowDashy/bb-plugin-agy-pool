@@ -111,7 +111,7 @@ type EmitSignalFn = <K extends keyof typeof hostSignals>(
 ) => Promise<void>;
 
 class HostCloudCodeProxy {
-  private readonly secret = randomBytes(18).toString("hex");
+  private secret = randomBytes(18).toString("hex");
   private server: http.Server | null = null;
   private port: number | null = null;
   private retainLease: { dispose(): void } | null = null;
@@ -146,23 +146,58 @@ class HostCloudCodeProxy {
     return this.server !== null && this.port !== null && this.server.listening;
   }
 
+  private listenOnPort(port: number): Promise<http.Server> {
+    const srv = http.createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    return new Promise<http.Server>((resolve, reject) => {
+      srv.once("error", reject);
+      srv.listen(port, "127.0.0.1", () => {
+        srv.removeListener("error", reject);
+        resolve(srv);
+      });
+    });
+  }
+
+  private async bindServer(preferredPort?: number): Promise<http.Server> {
+    if (preferredPort) {
+      const retryDelaysMs = [50, 100, 200, 400, 600];
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+        try {
+          return await this.listenOnPort(preferredPort);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException | null)?.code;
+          if (code === "EADDRINUSE" && attempt < retryDelaysMs.length) {
+            await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+            continue;
+          }
+          if (code === "EADDRINUSE" || code === "EACCES") {
+            break;
+          }
+          throw err;
+        }
+      }
+    }
+    return this.listenOnPort(0);
+  }
+
   async ensureStarted(params: {
+    preferredPort?: number;
+    secret?: string;
     retainWorker: () => { dispose(): void };
     emitSignal: EmitSignalFn;
     lifecycleSignal: AbortSignal;
   }): Promise<{ port: number; secret: string }> {
     this.emitSignal = params.emitSignal;
-    if (this.server && this.port !== null) {
+    if (this.server && this.port !== null && this.server.listening) {
       return { port: this.port, secret: this.secret };
     }
 
-    const srv = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
-    });
-    await new Promise<void>((resolve, reject) => {
-      srv.once("error", reject);
-      srv.listen(0, "127.0.0.1", () => resolve());
-    });
+    if (params.secret) {
+      this.secret = params.secret;
+    }
+
+    const srv = await this.bindServer(params.preferredPort);
     const addr = srv.address();
     if (!addr || typeof addr !== "object") {
       srv.close();
@@ -181,6 +216,7 @@ class HostCloudCodeProxy {
     if (this.server) {
       try {
         this.server.close();
+        this.server.closeAllConnections?.();
       } catch {
         // Ignore close errors.
       }
@@ -387,9 +423,11 @@ export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
   handlers: {
-    ensureProxy: async ({ snapshot }, context) => {
+    ensureProxy: async ({ snapshot, preferredPort, secret }, context) => {
       proxy.updateSnapshot(snapshot);
       return proxy.ensureStarted({
+        preferredPort,
+        secret,
         retainWorker: () => context.experimental_retainWorker(),
         emitSignal: (name, payload) => context.experimental_emitSignal(name, payload),
         lifecycleSignal: context.lifecycle.signal,

@@ -25,6 +25,9 @@ import { QuotaTracker } from "./lib/usage.js";
 import { AccountVault } from "./lib/vault.js";
 
 const STATE_CHANGED_CHANNEL = "agy-pool-changed";
+const HOST_PROXIES_KV_KEY = "host-proxies-v1";
+
+type HostProxyEndpoint = { port: number; secret: string };
 
 const quotaBucketSchema = z.object({
   id: z.string(),
@@ -154,11 +157,45 @@ export default async function plugin(bb: BbPluginApi) {
     experimental_signals: hostSignals,
   });
 
-  const hostProxies = new Map<string, { port: number; secret: string }>();
-  const inflightEnsure = new Map<string, Promise<{ port: number; secret: string }>>();
+  const hostProxies = new Map<string, HostProxyEndpoint>();
+  const inflightEnsure = new Map<string, Promise<HostProxyEndpoint>>();
+  let persistedHostProxies: Record<string, HostProxyEndpoint> | null = null;
   let requestCount = 0;
   let lastRequest: ProxyRequestRecord | null = null;
   let pendingLogin: (PendingLoginSession & { error: string | null }) | null = null;
+
+  async function loadPersistedHostProxies(): Promise<Record<string, HostProxyEndpoint>> {
+    if (persistedHostProxies) return persistedHostProxies;
+    const saved = await bb.storage.kv.get<Record<string, HostProxyEndpoint>>(HOST_PROXIES_KV_KEY);
+    const cleaned: Record<string, HostProxyEndpoint> = {};
+    if (saved && typeof saved === "object") {
+      for (const [hostId, ep] of Object.entries(saved)) {
+        if (
+          ep &&
+          typeof ep.port === "number" &&
+          Number.isInteger(ep.port) &&
+          ep.port >= 1 &&
+          ep.port <= 65535 &&
+          typeof ep.secret === "string" &&
+          ep.secret.length >= 16
+        ) {
+          cleaned[hostId] = { port: ep.port, secret: ep.secret };
+        }
+      }
+    }
+    persistedHostProxies = cleaned;
+    return cleaned;
+  }
+
+  async function savePersistedHostProxy(hostId: string, endpoint: HostProxyEndpoint): Promise<void> {
+    const map = await loadPersistedHostProxies();
+    const existing = map[hostId];
+    if (existing && existing.port === endpoint.port && existing.secret === endpoint.secret) {
+      return;
+    }
+    map[hostId] = { port: endpoint.port, secret: endpoint.secret };
+    await bb.storage.kv.set(HOST_PROXIES_KV_KEY, map);
+  }
 
   function buildProxyStatus(): ProxyStatus {
     const firstProxy = hostProxies.values().next().value;
@@ -225,17 +262,29 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
-  async function ensureHostProxy(hostId: string): Promise<{ port: number; secret: string }> {
+  async function ensureHostProxy(hostId: string): Promise<HostProxyEndpoint> {
     const inflight = inflightEnsure.get(hostId);
     if (inflight) {
       return inflight;
     }
     const promise = (async () => {
       try {
-        const snapshot = await buildCredentialsSnapshot();
-        const result = await hostClient.call("ensureProxy", { snapshot }, { hostId });
+        const [snapshot, savedMap] = await Promise.all([
+          buildCredentialsSnapshot(),
+          loadPersistedHostProxies(),
+        ]);
+        const saved = savedMap[hostId];
+        const result = await hostClient.call(
+          "ensureProxy",
+          {
+            snapshot,
+            ...(saved ? { preferredPort: saved.port, secret: saved.secret } : {}),
+          },
+          { hostId },
+        );
         const prev = hostProxies.get(hostId);
         hostProxies.set(hostId, result);
+        await savePersistedHostProxy(hostId, result);
         if (!prev || prev.port !== result.port || prev.secret !== result.secret) {
           bb.log.info(`Host proxy listening on ${hostId} (127.0.0.1:${result.port})`);
         }
@@ -687,6 +736,27 @@ export default async function plugin(bb: BbPluginApi) {
       },
     }),
   );
+
+  // Proactively re-bind previously active host proxies on plugin startup/reload so
+  // already-running threads keep working without waiting for a new contributeEnv call.
+  void (async () => {
+    try {
+      const [{ enabled }, savedMap] = await Promise.all([
+        settings.get(),
+        loadPersistedHostProxies(),
+      ]);
+      if (!enabled) return;
+      await Promise.allSettled(
+        Object.keys(savedMap).map((hostId) =>
+          ensureHostProxy(hostId).catch(() => {
+            // Host may currently be offline; it will bind lazily when used.
+          }),
+        ),
+      );
+    } catch {
+      // Ignore startup warm-up errors.
+    }
+  })();
 
   bb.log.info("Agy Pool ready");
 }
