@@ -142,6 +142,10 @@ class HostCloudCodeProxy {
     }
   }
 
+  isListening(): boolean {
+    return this.server !== null && this.port !== null && this.server.listening;
+  }
+
   async ensureStarted(params: {
     retainWorker: () => { dispose(): void };
     emitSignal: EmitSignalFn;
@@ -393,7 +397,7 @@ export default experimental_defineHostEntry({
     },
     syncCredentials: async ({ snapshot }) => {
       proxy.updateSnapshot(snapshot);
-      return { ok: true };
+      return { ok: proxy.isListening() };
     },
   },
   dispose: async () => {

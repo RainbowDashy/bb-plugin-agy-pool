@@ -211,7 +211,10 @@ export default async function plugin(bb: BbPluginApi) {
     await Promise.allSettled(
       hosts.map(async (hostId) => {
         try {
-          await hostClient.call("syncCredentials", { snapshot }, { hostId });
+          const res = await hostClient.call("syncCredentials", { snapshot }, { hostId });
+          if (!res.ok) {
+            hostProxies.delete(hostId);
+          }
         } catch (err) {
           hostProxies.delete(hostId);
           bb.log.warn(
@@ -223,10 +226,6 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function ensureHostProxy(hostId: string): Promise<{ port: number; secret: string }> {
-    const cached = hostProxies.get(hostId);
-    if (cached) {
-      return cached;
-    }
     const inflight = inflightEnsure.get(hostId);
     if (inflight) {
       return inflight;
@@ -235,9 +234,15 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const snapshot = await buildCredentialsSnapshot();
         const result = await hostClient.call("ensureProxy", { snapshot }, { hostId });
+        const prev = hostProxies.get(hostId);
         hostProxies.set(hostId, result);
-        bb.log.info(`Host proxy listening on ${hostId} (127.0.0.1:${result.port})`);
+        if (!prev || prev.port !== result.port || prev.secret !== result.secret) {
+          bb.log.info(`Host proxy listening on ${hostId} (127.0.0.1:${result.port})`);
+        }
         return result;
+      } catch (err) {
+        hostProxies.delete(hostId);
+        throw err;
       } finally {
         inflightEnsure.delete(hostId);
       }
