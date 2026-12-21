@@ -20,13 +20,14 @@ function constantTimeEquals(a: string, b: string): boolean {
 }
 
 /**
- * Parses `/t/<threadId>/<secret>/<rest...>` or `/host/<secret>/<rest...>`.
+ * Parses `/t/<threadId>/<secret>/<rest...>`, `/h/<accountTag>/<secret>/<rest...>`,
+ * or legacy `/host/<secret>/<rest...>`.
  * Returns null if secret is missing or invalid.
  */
 function parseProxyRoute(
   rawUrl: string,
   expectedSecret: string,
-): { threadId: string | null; upstreamPath: string } | null {
+): { threadId: string | null; accountHint: string | null; upstreamPath: string } | null {
   const qIdx = rawUrl.indexOf("?");
   const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
   const search = qIdx === -1 ? "" : rawUrl.slice(qIdx);
@@ -37,6 +38,18 @@ function parseProxyRoute(
     if (!constantTimeEquals(secret, expectedSecret)) return null;
     return {
       threadId: decodeURIComponent(rawThreadId),
+      accountHint: null,
+      upstreamPath: `${rest}${search}`,
+    };
+  }
+
+  const hostAccountMatch = pathname.match(/^\/h\/([^/]+)\/([^/]+)(\/.*)?$/u);
+  if (hostAccountMatch) {
+    const [, rawAccountTag, secret, rest = "/"] = hostAccountMatch;
+    if (!constantTimeEquals(secret, expectedSecret)) return null;
+    return {
+      threadId: null,
+      accountHint: decodeURIComponent(rawAccountTag),
       upstreamPath: `${rest}${search}`,
     };
   }
@@ -47,6 +60,7 @@ function parseProxyRoute(
     if (!constantTimeEquals(secret, expectedSecret)) return null;
     return {
       threadId: null,
+      accountHint: null,
       upstreamPath: `${rest}${search}`,
     };
   }
@@ -237,10 +251,21 @@ class HostCloudCodeProxy {
     this.refreshWaiters.clear();
   }
 
-  private resolveAccount(threadId: string | null): HostAccountCredential | null {
+  private resolveAccount(
+    threadId: string | null,
+    accountHint: string | null,
+  ): HostAccountCredential | null {
     const override = threadId ? this.snapshot.threadOverrides[threadId] : undefined;
     if (override === "native") return null;
-    const targetId = override ?? this.snapshot.activeAccountId;
+    if (override) {
+      return this.snapshot.accounts.find((a) => a.id === override) ?? null;
+    }
+    if (accountHint === "native") return null;
+    if (accountHint) {
+      const hinted = this.snapshot.accounts.find((a) => a.id === accountHint);
+      if (hinted) return hinted;
+    }
+    const targetId = this.snapshot.activeAccountId;
     if (!targetId) return null;
     return this.snapshot.accounts.find((a) => a.id === targetId) ?? null;
   }
@@ -292,7 +317,7 @@ class HostCloudCodeProxy {
       }
       const rawBody = Buffer.concat(bodyChunks);
 
-      let account = this.resolveAccount(route.threadId);
+      let account = this.resolveAccount(route.threadId, route.accountHint);
       if (account && account.expiresAtMs - Date.now() <= ACCESS_TOKEN_REFRESH_MARGIN_MS) {
         const refreshed = await this.requestTokenRefresh(account);
         if (refreshed) account = refreshed;
