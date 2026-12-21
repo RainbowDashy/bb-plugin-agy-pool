@@ -303,11 +303,15 @@ export default async function plugin(bb: BbPluginApi) {
   function buildCloudCodeUrl(
     endpoint: { port: number; secret: string },
     threadId: string | null,
+    activeAccountId: string | null,
   ): string {
     if (threadId) {
       return `http://127.0.0.1:${endpoint.port}/t/${encodeURIComponent(threadId)}/${endpoint.secret}`;
     }
-    return `http://127.0.0.1:${endpoint.port}/host/${endpoint.secret}`;
+    // Include activeAccountId (or "native") in host-level URLs so BB's model catalog
+    // fingerprint and provider-acp's model/options caches invalidate immediately on switch.
+    const accountTag = activeAccountId ?? "native";
+    return `http://127.0.0.1:${endpoint.port}/h/${encodeURIComponent(accountTag)}/${endpoint.secret}`;
   }
 
   const unsubscribeWorkerExit = hostClient.experimental_onWorkerExit(({ hostId }) => {
@@ -424,10 +428,11 @@ export default async function plugin(bb: BbPluginApi) {
   ) {
     try {
       const endpoint = await ensureHostProxy(hostId);
+      const state = await vault.getState();
       return [
         {
           name: "CLOUD_CODE_URL",
-          value: buildCloudCodeUrl(endpoint, threadId),
+          value: buildCloudCodeUrl(endpoint, threadId, state.activeAccountId),
           reason,
         },
       ];
