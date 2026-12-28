@@ -17,6 +17,13 @@ interface OAuthClientConfig {
 
 let cachedOAuthClient: OAuthClientConfig | null = null;
 
+export function extractOAuthClientSecret(text: string): string | null {
+  // Go's binary string table can place two client secrets back to back. The
+  // fixed 35-character shape keeps the first secret from consuming the next
+  // one and avoids tying discovery to an adjacent hostname.
+  return text.match(/GOCSPX-[A-Za-z0-9_-]{28}/)?.[0] ?? null;
+}
+
 function resolveAgyBinaryPath(): string | null {
   const exe = process.platform === "win32" ? "agy.exe" : "agy";
   const pathEnv = process.env.PATH ?? "";
@@ -71,8 +78,7 @@ function discoverOAuthClientFromAgyBinary(binaryPath: string): OAuthClientConfig
         }
       }
       if (!clientSecret) {
-        const secretMatch = text.match(/(GOCSPX-[A-Za-z0-9_-]{20,40})cloudcode-pa/);
-        if (secretMatch) clientSecret = secretMatch[1];
+        clientSecret = extractOAuthClientSecret(text);
       }
       pos += CHUNK;
     }
