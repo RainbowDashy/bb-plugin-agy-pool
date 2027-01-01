@@ -46,6 +46,22 @@ function formatResetTime(iso: string | null): string | null {
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
 }
 
+function summarizeAccountQuota(account: AccountView): string | null {
+  if (account.needsReauth) return "re-sign in required";
+  const buckets = account.quota?.buckets ?? [];
+  if (buckets.length === 0) return null;
+  const gemini = buckets.filter((b) => b.label.toLowerCase().startsWith("gemini"));
+  const chosen = gemini.length > 0 ? gemini : buckets.slice(0, 2);
+  return chosen
+    .slice(0, 2)
+    .map((b) => {
+      const rem = Math.max(0, Math.min(100, 100 - b.usedPercent));
+      const win = b.window === "other" ? b.label : b.window;
+      return `${rem}% ${win}`;
+    })
+    .join(" · ");
+}
+
 function QuotaBar({
   label,
   usedPercent,
@@ -85,45 +101,133 @@ function QuotaBar({
 function AccountCard({
   account,
   isActive,
+  isSelected,
   busy,
   onUse,
+  onReauth,
+  onRename,
   onRemove,
 }: {
   account: AccountView;
   isActive: boolean;
+  isSelected: boolean;
   busy: boolean;
   onUse: () => void;
+  onReauth: () => void;
+  onRename: (label: string) => Promise<void>;
   onRemove: () => void;
 }) {
+  const [editing, setEditing] = useState(false);
+  const [draftLabel, setDraftLabel] = useState(account.label);
+
+  useEffect(() => {
+    setDraftLabel(account.label);
+  }, [account.label]);
+
+  const handleRenameSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = draftLabel.trim();
+    if (!trimmed || trimmed === account.label) {
+      setEditing(false);
+      return;
+    }
+    await onRename(trimmed);
+    setEditing(false);
+  };
+
   return (
     <div
       className={cn(
         "rounded-lg border p-4 transition-colors",
-        isActive ? "border-primary bg-card" : "border-border bg-card/60",
+        account.needsReauth
+          ? "border-amber-500/40 bg-card/80"
+          : isActive
+            ? "border-primary bg-card"
+            : "border-border bg-card/60",
       )}
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="truncate font-medium text-foreground">{account.label}</span>
-            {isActive && (
-              <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-primary">
-                Active
-              </span>
-            )}
-            {account.tier && (
-              <span className="rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground">
-                {account.tier}
-              </span>
-            )}
-          </div>
+          {editing ? (
+            <form onSubmit={handleRenameSubmit} className="flex items-center gap-1.5">
+              <Input
+                value={draftLabel}
+                onChange={(e) => setDraftLabel(e.target.value)}
+                className="h-7 max-w-52 text-xs"
+                autoFocus
+                disabled={busy}
+              />
+              <Button type="submit" size="sm" variant="default" className="h-7 px-2 text-xs" disabled={busy}>
+                Save
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                onClick={() => {
+                  setDraftLabel(account.label);
+                  setEditing(false);
+                }}
+              >
+                Cancel
+              </Button>
+            </form>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="truncate font-medium text-foreground">{account.label}</span>
+              {isActive && !account.needsReauth && (
+                <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-primary">
+                  Active
+                </span>
+              )}
+              {!isActive && isSelected && !account.needsReauth && (
+                <span className="rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                  Selected (paused)
+                </span>
+              )}
+              {account.needsReauth && (
+                <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  Re-sign in required
+                </span>
+              )}
+            </div>
+          )}
           <p className="mt-0.5 truncate text-xs text-muted-foreground">{account.email}</p>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {!isActive && (
-            <Button size="sm" variant="default" disabled={busy} onClick={onUse}>
-              Use
+        <div className="flex shrink-0 items-center gap-1">
+          {account.needsReauth ? (
+            <Button size="sm" variant="default" disabled={busy} onClick={onReauth}>
+              Re-sign in
+            </Button>
+          ) : (
+            !isSelected && (
+              <Button size="sm" variant="default" disabled={busy} onClick={onUse}>
+                Use
+              </Button>
+            )
+          )}
+          <Button
+            size="icon"
+            variant="ghost"
+            className="size-8 text-muted-foreground hover:text-foreground"
+            aria-label={`Rename ${account.label}`}
+            disabled={busy}
+            onClick={() => setEditing((v) => !v)}
+          >
+            <Icon name="Pencil" className="size-3.5" />
+          </Button>
+          {!account.needsReauth && (
+            <Button
+              size="icon"
+              variant="ghost"
+              className="size-8 text-muted-foreground hover:text-foreground"
+              aria-label={`Re-sign in ${account.email}`}
+              disabled={busy}
+              onClick={onReauth}
+            >
+              <Icon name="KeyRound" className="size-3.5" />
             </Button>
           )}
           <Button
@@ -139,7 +243,12 @@ function AccountCard({
         </div>
       </div>
 
-      {account.quota && account.quota.buckets.length > 0 ? (
+      {account.needsReauth ? (
+        <p className="mt-2.5 text-xs text-muted-foreground">
+          Sign in again with native <code className="rounded bg-muted px-1">agy login</code> to
+          restore quota tracking and account switching.
+        </p>
+      ) : account.quota && account.quota.buckets.length > 0 ? (
         <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           {account.quota.buckets.map((bucket) => (
             <QuotaBar
@@ -165,6 +274,7 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
   const [labelInput, setLabelInput] = useState("");
   const [redirectInput, setRedirectInput] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [syncingHosts, setSyncingHosts] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
   const copyText = useCallback(async (text: string) => {
@@ -184,18 +294,23 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
     window.setTimeout(() => setCopiedLink(false), 2000);
   }, []);
 
-  const handleStartLogin = async (options?: { openWindow?: boolean; copyToClipboard?: boolean }) => {
+  const handleStartLogin = async (options?: {
+    openWindow?: boolean;
+    copyToClipboard?: boolean;
+    reauthAccountId?: string;
+    label?: string;
+  }) => {
     const openWindow = options?.openWindow ?? true;
     const copyToClipboard = options?.copyToClipboard ?? false;
     setBusy(true);
     setError(null);
     try {
-      const trimmedLabel = labelInput.trim();
-      const login = await rpc.call(
-        "login_start",
-        trimmedLabel ? { label: trimmedLabel } : {},
-      );
-      setLabelInput("");
+      const trimmedLabel = (options?.label ?? labelInput).trim();
+      const login = await rpc.call("login_start", {
+        ...(trimmedLabel ? { label: trimmedLabel } : {}),
+        ...(options?.reauthAccountId ? { reauthAccountId: options.reauthAccountId } : {}),
+      });
+      if (!options?.reauthAccountId) setLabelInput("");
       if (copyToClipboard) {
         await copyText(login.authUrl);
       }
@@ -213,6 +328,21 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
   const handleStartLoginSubmit = (event: FormEvent) => {
     event.preventDefault();
     void handleStartLogin({ openWindow: true, copyToClipboard: false });
+  };
+
+  const handleImportCurrent = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const trimmedLabel = labelInput.trim();
+      await rpc.call("account_import", trimmedLabel ? { label: trimmedLabel } : {});
+      setLabelInput("");
+      refetch();
+    } catch (cause) {
+      report(cause);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleCompleteLogin = async (event: FormEvent) => {
@@ -257,6 +387,19 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
     }
   };
 
+  const handleRenameAccount = async (accountId: string, label: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await rpc.call("account_rename", { accountId, label });
+      refetch();
+    } catch (cause) {
+      report(cause);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRemoveAccount = async (accountId: string) => {
     setBusy(true);
     setError(null);
@@ -283,7 +426,22 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
     }
   };
 
-  const isNativeActive = state !== null && state.activeAccountId === null;
+  const handleSyncHosts = async () => {
+    setSyncingHosts(true);
+    setError(null);
+    try {
+      await rpc.call("hosts_sync", null);
+      refetch();
+    } catch (cause) {
+      report(cause);
+    } finally {
+      setSyncingHosts(false);
+    }
+  };
+
+  const readyAccounts = state?.accounts.filter((a) => !a.needsReauth) ?? [];
+  const routingEnabled = state?.enabled ?? true;
+  const isNativeActive = state !== null && (!routingEnabled || state.activeAccountId === null);
 
   return (
     <div className={cn("space-y-5", !compact && "mx-auto max-w-2xl px-6 py-8")}>
@@ -293,22 +451,33 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
             Agy Pool
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Sign in with multiple Google accounts and switch the active account for{" "}
+            Switch the active Google account for{" "}
             <code className="rounded bg-muted px-1 py-0.5 text-xs">antigravity-plus</code>{" "}
-            at any time—no restarts or Keychain swaps.
+            across all hosts using native <code className="rounded bg-muted px-1 py-0.5 text-xs">agy</code>{" "}
+            file-token auth—existing and forked threads reload seamlessly on their next turn.
           </p>
         </div>
 
         <Button
           size="sm"
           variant="outline"
-          disabled={refreshing || !state || state.accounts.length === 0}
+          disabled={refreshing || readyAccounts.length === 0}
           onClick={handleRefreshQuotas}
         >
           <Icon name="RefreshCw" className={cn("mr-1.5 size-3.5", refreshing && "animate-spin")} />
           Refresh quotas
         </Button>
       </div>
+
+      {state && !state.enabled && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          Agy Pool routing is currently disabled in plugin settings. Threads use each host&apos;s
+          native <code className="rounded bg-muted px-1">agy</code> login until re-enabled.
+        </div>
+      )}
 
       {error && (
         <div
@@ -319,45 +488,59 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
         </div>
       )}
 
-      {/* Add account / pending OAuth flow */}
+      {/* Add account / pending native agy login flow */}
       <div className="rounded-lg border border-border bg-card p-4">
         {!state?.pendingLogin ? (
-          <form onSubmit={handleStartLoginSubmit} className="flex flex-wrap items-center gap-2">
-            <Input
-              value={labelInput}
-              onChange={(e) => setLabelInput(e.target.value)}
-              placeholder="Optional label (e.g. personal, work)"
-              className="min-w-44 flex-1"
-              disabled={busy}
-            />
-            <Button type="submit" disabled={busy}>
-              <Icon name="Plus" className="mr-1.5 size-4" />
-              Add Google account
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void handleStartLogin({ openWindow: false, copyToClipboard: true })}
-            >
-              <Icon name="Copy" className="mr-1.5 size-4" />
-              Copy sign-in link
-            </Button>
+          <form onSubmit={handleStartLoginSubmit} className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={labelInput}
+                onChange={(e) => setLabelInput(e.target.value)}
+                placeholder="Optional label (e.g. personal, work)"
+                className="min-w-44 flex-1"
+                disabled={busy}
+              />
+              <Button type="submit" disabled={busy}>
+                <Icon name="Plus" className="mr-1.5 size-4" />
+                Add Google account
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void handleStartLogin({ openWindow: false, copyToClipboard: true })}
+              >
+                <Icon name="Copy" className="mr-1.5 size-4" />
+                Copy link
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() => void handleImportCurrent()}
+              >
+                <Icon name="Download" className="mr-1.5 size-4" />
+                Import current agy
+              </Button>
+            </div>
           </form>
         ) : (
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <p className="text-sm font-medium text-foreground">
-                Waiting for Google sign-in…
+                {state.pendingLogin.reauthAccountId
+                  ? `Re-authenticating ${state.pendingLogin.label ?? "account"}…`
+                  : "Waiting for Google sign-in…"}
               </p>
               <Button size="sm" variant="ghost" onClick={handleCancelLogin} disabled={busy}>
                 Cancel
               </Button>
             </div>
             <p className="text-xs text-muted-foreground">
-              Open or share the sign-in link below. After signing in on Google&apos;s page, it will
-              redirect to <code className="rounded bg-muted px-1">antigravity.google/oauth-callback</code>{" "}
-              and show an authorization code—paste that code (or the full redirected URL) below.
+              Sign in through <code className="rounded bg-muted px-1">agy login --no-browser</code>{" "}
+              using the link below, then paste the authorization code (or full{" "}
+              <code className="rounded bg-muted px-1">antigravity.google/oauth-callback</code> URL)
+              from Google&apos;s page.
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" asChild>
@@ -375,14 +558,11 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
                 {copiedLink ? "Copied!" : "Copy link"}
               </Button>
             </div>
-            {state.pendingLogin.error && (
-              <p className="text-xs text-destructive">{state.pendingLogin.error}</p>
-            )}
             <form onSubmit={handleCompleteLogin} className="flex gap-2">
               <Input
                 value={redirectInput}
                 onChange={(e) => setRedirectInput(e.target.value)}
-                placeholder="Paste authorization code or redirected URL"
+                placeholder="Paste authorization code or callback URL"
                 className="flex-1 text-xs"
                 disabled={busy}
               />
@@ -402,16 +582,26 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
           </div>
         ) : state.accounts.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
-            No pooled Google accounts yet. Add one above to get started.
+            No accounts yet. Click <strong>Import current agy</strong> or{" "}
+            <strong>Add Google account</strong> above.
           </div>
         ) : (
           state.accounts.map((account) => (
             <AccountCard
               key={account.id}
               account={account}
-              isActive={state.activeAccountId === account.id}
+              isActive={routingEnabled && state.activeAccountId === account.id}
+              isSelected={state.activeAccountId === account.id}
               busy={busy}
               onUse={() => handleUseAccount(account.id)}
+              onReauth={() =>
+                void handleStartLogin({
+                  openWindow: true,
+                  reauthAccountId: account.id,
+                  label: account.label,
+                })
+              }
+              onRename={(label) => handleRenameAccount(account.id, label)}
               onRemove={() => handleRemoveAccount(account.id)}
             />
           ))
@@ -437,7 +627,8 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
                 )}
               </div>
               <p className="text-xs text-muted-foreground">
-                Pass requests through directly using your machine&apos;s default Keychain sign-in.
+                Use each machine&apos;s own default <code className="text-[11px]">agy</code> sign-in
+                without pool switching.
               </p>
             </div>
             {!isNativeActive && (
@@ -454,21 +645,46 @@ function AgyPoolManager({ compact = false }: { compact?: boolean }) {
         )}
       </div>
 
-      {/* Proxy status footer */}
-      {state && (
+      {/* Host sync footer */}
+      {state && state.hosts.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground">
-          <span>
-            Proxy:{" "}
-            {state.proxy.listening
-              ? `127.0.0.1:${state.proxy.port} · ${state.proxy.requestCount} reqs`
-              : "ready (starts on first request)"}
-          </span>
-          {state.proxy.lastRequest && (
-            <span className="truncate font-mono">
-              Last: {state.proxy.lastRequest.status} {state.proxy.lastRequest.path} (
-              {state.proxy.lastRequest.accountEmail ?? "native"})
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>Hosts:</span>
+            {state.hosts.map((host) => (
+              <span
+                key={host.hostId}
+                className={cn(
+                  "inline-flex items-center gap-1.5",
+                  host.error && "text-destructive",
+                )}
+                title={host.error ?? (host.agyVersion ? `agy ${host.agyVersion}` : undefined)}
+              >
+                <span
+                  className={cn(
+                    "size-1.5 rounded-full",
+                    !host.connected
+                      ? "bg-muted-foreground/40"
+                      : host.error
+                        ? "bg-destructive"
+                        : host.synced
+                          ? "bg-emerald-500"
+                          : "bg-amber-500",
+                  )}
+                />
+                <span>{host.name}</span>
+              </span>
+            ))}
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-xs"
+            disabled={syncingHosts}
+            onClick={handleSyncHosts}
+          >
+            <Icon name="RefreshCw" className={cn("mr-1 size-3", syncingHosts && "animate-spin")} />
+            Sync hosts
+          </Button>
         </div>
       )}
     </div>
@@ -499,11 +715,11 @@ export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "accounts",
     title: "Google accounts",
-    description: "Add Google accounts and manually switch the active account for Antigravity.",
+    description: "Add Google accounts and switch the active account for Antigravity Provider +.",
     component: AgyPoolSettingsSection,
   });
 
-  // Per-thread quick account switcher in thread menu for antigravity-plus threads.
+  // Quick global account switcher in thread menu with inline quota summary.
   app.slots.experimental_threadAction({
     id: "switch-account",
     title: "Switch Agy account",
@@ -514,39 +730,37 @@ export default definePluginApp((app) => {
       const { rpc, state } = usePoolState();
       return { rpc, state };
     },
-    item: ({ thread, data }) => {
+    item: ({ data }) => {
       const { rpc, state } = data;
-      if (!state || state.accounts.length === 0) return null;
-      const override = state.threadOverrides[thread.id];
-      const effectiveId = override === "native" ? null : (override ?? state.activeAccountId);
-      const effectiveAccount = state.accounts.find((a) => a.id === effectiveId);
-      const detail =
-        override === "native"
-          ? "Native agy (pinned)"
-          : effectiveAccount
-            ? `${effectiveAccount.label}${override ? " (pinned)" : ""}`
-            : "Native agy";
+      if (!state || !state.enabled) return null;
+      const readyAccounts = state.accounts.filter((a) => !a.needsReauth);
+      if (readyAccounts.length === 0) return null;
+
+      const selectedAccount =
+        state.activeAccountId === null
+          ? null
+          : (state.accounts.find((a) => a.id === state.activeAccountId) ?? null);
+      const selectedQuota = selectedAccount ? summarizeAccountQuota(selectedAccount) : null;
+      const detail = selectedAccount
+        ? selectedQuota
+          ? `${selectedAccount.label} (${selectedQuota})`
+          : selectedAccount.label
+        : "Native agy";
 
       const choices = [
-        ...state.accounts.map((a) => ({
-          id: a.id,
-          label: `${a.label} (${a.email})`,
-          selected: effectiveId === a.id && override !== undefined,
-        })),
+        ...readyAccounts.map((a) => {
+          const q = summarizeAccountQuota(a);
+          return {
+            id: a.id,
+            label: q ? `${a.label} — ${q}` : `${a.label} (${a.email})`,
+            selected: state.activeAccountId === a.id,
+          };
+        }),
         {
           id: "native",
           label: "Native agy login",
-          selected: override === "native",
+          selected: state.activeAccountId === null,
         },
-        ...(override
-          ? [
-              {
-                id: "default",
-                label: "Use global default",
-                selected: false,
-              },
-            ]
-          : []),
       ];
 
       return {
@@ -555,13 +769,12 @@ export default definePluginApp((app) => {
         icon: "Users",
         choices: {
           items: choices,
-          hint: "Pins an account for this thread without restarting it.",
+          hint: "Switches the active Google account globally; existing threads reload on their next turn.",
         },
         run: async ({ value }) => {
           if (!value) return;
           await rpc.call("account_use", {
-            accountId: value === "default" ? null : value,
-            threadId: thread.id,
+            accountId: value === "native" ? null : value,
           });
         },
       };

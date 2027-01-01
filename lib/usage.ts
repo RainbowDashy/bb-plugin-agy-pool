@@ -1,9 +1,10 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { discoverAccountInfo, fetchAccountQuota, type AccountQuotaSummary } from "./oauth.js";
-import type { AccountVault, PoolAccount } from "./vault.js";
+import type { AccountQuotaSummary } from "./agy-cli.ts";
+import type { AccountVault, PoolAccount } from "./vault.ts";
 
-const USAGE_CACHE_TTL_MS = 60_000;
+const USAGE_OK_TTL_MS = 60_000;
+const USAGE_ERROR_TTL_MS = 30_000;
 
 const providerUsageWindowSchema = z.object({
   label: z.string(),
@@ -51,46 +52,104 @@ export const providerUsageRpcContract = defineRpcContract({
   },
 });
 
-export class QuotaTracker {
-  private readonly cache = new Map<string, { summary: AccountQuotaSummary; cachedAtMs: number }>();
-  private readonly inflight = new Map<string, Promise<AccountQuotaSummary>>();
+export interface QuotaFetchResult {
+  fetchedAt: string;
+  buckets: AccountQuotaSummary["buckets"];
+  error: string | null;
+  authExpired: boolean;
+  updatedTokenBase64: string | null;
+}
 
-  constructor(private readonly vault: AccountVault) {}
+export type FetchQuotaFn = (tokenBase64: string) => Promise<QuotaFetchResult>;
+
+export class QuotaTracker {
+  private readonly vault: AccountVault;
+  private readonly fetchQuotaFromHost: FetchQuotaFn;
+  private readonly cache = new Map<
+    string,
+    { summary: AccountQuotaSummary; cachedAtMs: number; authExpired: boolean }
+  >();
+  private readonly inflight = new Map<string, Promise<AccountQuotaSummary>>();
+  private readonly generations = new Map<string, number>();
+
+  constructor(vault: AccountVault, fetchQuotaFromHost: FetchQuotaFn) {
+    this.vault = vault;
+    this.fetchQuotaFromHost = fetchQuotaFromHost;
+  }
 
   getCached(accountId: string): AccountQuotaSummary | null {
     return this.cache.get(accountId)?.summary ?? null;
   }
 
+  isAuthExpired(accountId: string): boolean {
+    return this.cache.get(accountId)?.authExpired === true;
+  }
+
   invalidate(accountId?: string): void {
-    if (accountId) this.cache.delete(accountId);
-    else this.cache.clear();
+    if (accountId) {
+      this.generations.set(accountId, (this.generations.get(accountId) ?? 0) + 1);
+      this.cache.delete(accountId);
+      this.inflight.delete(accountId);
+    } else {
+      for (const id of new Set([...this.cache.keys(), ...this.inflight.keys(), ...this.generations.keys()])) {
+        this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
+      }
+      this.cache.clear();
+      this.inflight.clear();
+    }
   }
 
   async getQuota(account: PoolAccount, refresh = false): Promise<AccountQuotaSummary> {
+    const tokenBase64 = this.vault.getTokenBase64(account.id);
+    if (!tokenBase64) {
+      return {
+        fetchedAt: new Date().toISOString(),
+        buckets: [],
+        error: "Re-sign in required (upgraded to native `agy` login)",
+      };
+    }
+
     const existing = this.cache.get(account.id);
-    if (!refresh && existing && Date.now() - existing.cachedAtMs < USAGE_CACHE_TTL_MS) {
-      return existing.summary;
+    if (!refresh && existing) {
+      const ttl = existing.summary.error ? USAGE_ERROR_TTL_MS : USAGE_OK_TTL_MS;
+      if (Date.now() - existing.cachedAtMs < ttl) {
+        return existing.summary;
+      }
     }
 
     const pending = this.inflight.get(account.id);
     if (pending) return pending;
 
-    const promise = (async () => {
+    const generation = this.generations.get(account.id) ?? 0;
+
+    let promise!: Promise<AccountQuotaSummary>;
+    promise = (async () => {
       try {
-        const accessToken = await this.vault.getAccessToken(account.id);
-        let projectId = account.projectId;
-        if (!projectId) {
-          const info = await discoverAccountInfo(accessToken);
-          projectId = info.projectId;
-          if (info.projectId || info.tier) {
-            await this.vault.updateAccountProfile(account.id, {
-              projectId: info.projectId,
-              tier: info.tier,
-            });
-          }
+        const res = await this.fetchQuotaFromHost(tokenBase64);
+        const stale = (this.generations.get(account.id) ?? 0) !== generation;
+        if (stale) {
+          return {
+            fetchedAt: res.fetchedAt,
+            buckets: res.buckets,
+            error: res.error,
+          };
         }
-        const summary = await fetchAccountQuota(accessToken, projectId);
-        this.cache.set(account.id, { summary, cachedAtMs: Date.now() });
+        if (res.authExpired) {
+          // Persist expired state so restarts and transient refresh errors don't keep retrying.
+          this.vault.clearAccountToken(account.id);
+        } else if (res.updatedTokenBase64) {
+          await this.vault.updateAccountToken(account.id, res.updatedTokenBase64);
+        }
+        const summary: AccountQuotaSummary = {
+          fetchedAt: res.fetchedAt,
+          buckets: res.buckets,
+          error: res.error,
+        };
+        this.cache.set(account.id, {
+          summary,
+          cachedAtMs: Date.now(),
+          authExpired: res.authExpired,
+        });
         return summary;
       } catch (err) {
         const summary: AccountQuotaSummary = {
@@ -98,10 +157,18 @@ export class QuotaTracker {
           buckets: [],
           error: err instanceof Error ? err.message : String(err),
         };
-        this.cache.set(account.id, { summary, cachedAtMs: Date.now() });
+        if ((this.generations.get(account.id) ?? 0) === generation) {
+          this.cache.set(account.id, {
+            summary,
+            cachedAtMs: Date.now(),
+            authExpired: false,
+          });
+        }
         return summary;
       } finally {
-        this.inflight.delete(account.id);
+        if (this.inflight.get(account.id) === promise) {
+          this.inflight.delete(account.id);
+        }
       }
     })();
 
@@ -116,17 +183,22 @@ export class QuotaTracker {
         "provider-usage.v1.listResources": async () => {
           const state = await this.vault.getState();
           return {
-            resources: state.accounts.map((account) => ({
-              id: account.id,
-              accountKey: account.email,
-              providerId: "antigravity-plus",
-              label: account.label === account.email ? account.email : `${account.label} (${account.email})`,
-              scope: {
-                kind: "pool" as const,
-                poolId: "agy-pool",
-                poolName: "Agy Pool",
-              },
-            })),
+            resources: state.accounts
+              .filter((account) => this.vault.hasValidToken(account.id))
+              .map((account) => ({
+                id: account.id,
+                accountKey: account.email,
+                providerId: "antigravity-plus",
+                label:
+                  account.label === account.email
+                    ? account.email
+                    : `${account.label} (${account.email})`,
+                scope: {
+                  kind: "pool" as const,
+                  poolId: "agy-pool",
+                  poolName: "Agy Pool",
+                },
+              })),
           };
         },
         "provider-usage.v1.getResource": async ({ resourceId, refresh }) => {
@@ -145,13 +217,32 @@ export class QuotaTracker {
               windows: [],
             };
           }
+          if (!this.vault.hasValidToken(account.id)) {
+            return {
+              resourceId: account.id,
+              accountKey: account.email,
+              providerId: "antigravity-plus",
+              label:
+                account.label === account.email
+                  ? account.email
+                  : `${account.label} (${account.email})`,
+              planLabel: null,
+              status: "unavailable" as const,
+              statusMessage: "Re-sign in required",
+              fetchedAt: new Date().toISOString(),
+              windows: [],
+            };
+          }
           const summary = await this.getQuota(account, refresh === true);
           return {
             resourceId: account.id,
             accountKey: account.email,
             providerId: "antigravity-plus",
-            label: account.label === account.email ? account.email : `${account.label} (${account.email})`,
-            planLabel: account.tier,
+            label:
+              account.label === account.email
+                ? account.email
+                : `${account.label} (${account.email})`,
+            planLabel: null,
             status: summary.error ? ("error" as const) : ("ok" as const),
             statusMessage: summary.error,
             fetchedAt: summary.fetchedAt,
@@ -165,7 +256,8 @@ export class QuotaTracker {
       },
       {
         experimental_discoverable: true,
-        experimental_description: "Per-account Gemini and Claude/GPT quota windows for Agy Pool accounts.",
+        experimental_description:
+          "Per-account Gemini and Claude/GPT quota windows for Agy Pool accounts.",
       },
     );
   }

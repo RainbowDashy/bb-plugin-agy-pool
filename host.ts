@@ -1,444 +1,596 @@
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import http from "node:http";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import {
-  hostContract,
-  hostSignals,
-  type HostAccountCredential,
-  type HostCredentialsSnapshot,
-} from "./lib/host-contract.js";
-import { CLOUD_CODE_UPSTREAM } from "./lib/oauth.js";
+  AGY_FORCE_FILE_TOKEN_ENV,
+  atomicWriteFile,
+  classifyAgyError,
+  extractAuthUrlFromLoginOutput,
+  findAgyBinary,
+  normalizeLoginCodeInput,
+  parseAgyLoginStatus,
+  parseAgyUsageJson,
+  resolveAgyAppDataDir,
+  resolveAgyAuthStatePath,
+  resolveAgyTokenPath,
+} from "./lib/agy-cli.js";
+import { hostContract, hostSignals } from "./lib/host-contract.js";
 
-const ACCESS_TOKEN_REFRESH_MARGIN_MS = 120_000;
-const TOKEN_REFRESH_WAIT_TIMEOUT_MS = 4_000;
+const execFileAsync = promisify(execFile);
 
-function constantTimeEquals(a: string, b: string): boolean {
-  const ab = Buffer.from(a, "utf8");
-  const bb = Buffer.from(b, "utf8");
-  if (ab.length !== bb.length) return false;
-  return timingSafeEqual(ab, bb);
+const LOGIN_START_TIMEOUT_MS = 12_000;
+const LOGIN_COMPLETE_TIMEOUT_MS = 25_000;
+const LOGIN_SESSION_TTL_MS = 10 * 60_000;
+const QUOTA_TIMEOUT_MS = 18_000;
+const STATUS_TIMEOUT_MS = 8_000;
+
+interface PendingLoginProcess {
+  loginId: string;
+  agyPath: string;
+  tempHome: string;
+  proc: ChildProcess;
+  output: string;
+  stderr: string;
+  exited: boolean;
+  exitCode: number | null;
+  retainLease: { dispose(): void };
+  ttlTimer: ReturnType<typeof setTimeout>;
+  lifecycleSignal: AbortSignal;
+  onLifecycleAbort: () => void;
 }
 
-/**
- * Parses `/t/<threadId>/<secret>/<rest...>` or `/host/<secret>/<rest...>`.
- * Returns null if secret is missing or invalid.
- */
-function parseProxyRoute(
-  rawUrl: string,
-  expectedSecret: string,
-): { threadId: string | null; upstreamPath: string } | null {
-  const qIdx = rawUrl.indexOf("?");
-  const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
-  const search = qIdx === -1 ? "" : rawUrl.slice(qIdx);
-
-  const threadMatch = pathname.match(/^\/t\/([^/]+)\/([^/]+)(\/.*)?$/u);
-  if (threadMatch) {
-    const [, rawThreadId, secret, rest = "/"] = threadMatch;
-    if (!constantTimeEquals(secret, expectedSecret)) return null;
-    return {
-      threadId: decodeURIComponent(rawThreadId),
-      upstreamPath: `${rest}${search}`,
-    };
-  }
-
-  const hostMatch = pathname.match(/^\/host\/([^/]+)(\/.*)?$/u);
-  if (hostMatch) {
-    const [, secret, rest = "/"] = hostMatch;
-    if (!constantTimeEquals(secret, expectedSecret)) return null;
-    return {
-      threadId: null,
-      upstreamPath: `${rest}${search}`,
-    };
-  }
-
-  return null;
+interface ActiveAccountMarker {
+  accountId: string;
+  email: string | null;
+  appliedAt: string;
 }
 
-function rewriteRequestJsonBody(
-  body: Buffer,
-  contentType: string | undefined,
-  account: HostAccountCredential | null,
-): { body: Buffer; model: string | null } {
-  if (body.length === 0) return { body, model: null };
-  const isJson = !contentType || contentType.toLowerCase().includes("json");
-  if (!isJson) return { body, model: null };
+let pendingLogin: PendingLoginProcess | null = null;
+let applyQueue: Promise<void> = Promise.resolve();
 
-  try {
-    const parsed = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { body, model: null };
-    }
-    const model = typeof parsed.model === "string" ? parsed.model : null;
-    if (
-      account?.projectId &&
-      typeof parsed.project === "string" &&
-      parsed.project !== account.projectId
-    ) {
-      parsed.project = account.projectId;
-      return { body: Buffer.from(JSON.stringify(parsed), "utf8"), model };
-    }
-    return { body, model };
-  } catch {
-    return { body, model: null };
-  }
-}
-
-function extractProjectFromLoadCodeAssist(respBuf: Buffer): string | null {
-  try {
-    const parsed = JSON.parse(respBuf.toString("utf8")) as {
-      cloudaicompanionProject?: string | { id?: string };
-    };
-    if (typeof parsed.cloudaicompanionProject === "string" && parsed.cloudaicompanionProject.trim()) {
-      return parsed.cloudaicompanionProject.trim();
-    }
-    if (
-      parsed.cloudaicompanionProject &&
-      typeof parsed.cloudaicompanionProject === "object" &&
-      typeof parsed.cloudaicompanionProject.id === "string" &&
-      parsed.cloudaicompanionProject.id.trim()
-    ) {
-      return parsed.cloudaicompanionProject.id.trim();
-    }
-  } catch {
-    // Ignore parse errors.
-  }
-  return null;
-}
-
-type EmitSignalFn = <K extends keyof typeof hostSignals>(
-  name: K,
-  payload: (typeof hostSignals)[K]["payload"]["_output"],
-) => Promise<void>;
-
-class HostCloudCodeProxy {
-  private secret = randomBytes(18).toString("hex");
-  private server: http.Server | null = null;
-  private port: number | null = null;
-  private retainLease: { dispose(): void } | null = null;
-  private emitSignal: EmitSignalFn | null = null;
-  private snapshot: HostCredentialsSnapshot = {
-    activeAccountId: null,
-    threadOverrides: {},
-    accounts: [],
+function isolatedAgyEnv(tempHome: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    HOME: tempHome,
+    ...(process.platform === "win32" ? { USERPROFILE: tempHome } : {}),
+    [AGY_FORCE_FILE_TOKEN_ENV]: "1",
   };
-  private readonly refreshWaiters = new Map<
-    string,
-    Set<{ prevToken: string; resolve: (account: HostAccountCredential | null) => void }>
-  >();
+}
 
-  updateSnapshot(next: HostCredentialsSnapshot): void {
-    this.snapshot = next;
-    for (const [accountId, waiters] of this.refreshWaiters.entries()) {
-      const updated = next.accounts.find((a) => a.id === accountId) ?? null;
-      for (const waiter of Array.from(waiters)) {
-        if (!updated || updated.accessToken !== waiter.prevToken) {
-          waiters.delete(waiter);
-          waiter.resolve(updated);
-        }
-      }
-      if (waiters.size === 0) {
-        this.refreshWaiters.delete(accountId);
-      }
-    }
-  }
+function activeMarkerPath(dataDir: string): string {
+  return join(dataDir, "active-account.json");
+}
 
-  isListening(): boolean {
-    return this.server !== null && this.port !== null && this.server.listening;
-  }
+function nativeBackupPath(dataDir: string): string {
+  return join(dataDir, "native-backup.token");
+}
 
-  private listenOnPort(port: number): Promise<http.Server> {
-    const srv = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
-    });
-    return new Promise<http.Server>((resolve, reject) => {
-      srv.once("error", reject);
-      srv.listen(port, "127.0.0.1", () => {
-        srv.removeListener("error", reject);
-        resolve(srv);
-      });
-    });
-  }
-
-  private async bindServer(preferredPort?: number): Promise<http.Server> {
-    if (preferredPort) {
-      const retryDelaysMs = [50, 100, 200, 400, 600];
-      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
-        try {
-          return await this.listenOnPort(preferredPort);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException | null)?.code;
-          if (code === "EADDRINUSE" && attempt < retryDelaysMs.length) {
-            await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
-            continue;
-          }
-          if (code === "EADDRINUSE" || code === "EACCES") {
-            break;
-          }
-          throw err;
-        }
-      }
-    }
-    return this.listenOnPort(0);
-  }
-
-  async ensureStarted(params: {
-    preferredPort?: number;
-    secret?: string;
-    retainWorker: () => { dispose(): void };
-    emitSignal: EmitSignalFn;
-    lifecycleSignal: AbortSignal;
-  }): Promise<{ port: number; secret: string }> {
-    this.emitSignal = params.emitSignal;
-    if (this.server && this.port !== null && this.server.listening) {
-      return { port: this.port, secret: this.secret };
-    }
-
-    if (params.secret) {
-      this.secret = params.secret;
-    }
-
-    const srv = await this.bindServer(params.preferredPort);
-    const addr = srv.address();
-    if (!addr || typeof addr !== "object") {
-      srv.close();
-      throw new Error("Could not determine host proxy port");
-    }
-
-    this.server = srv;
-    this.port = addr.port;
-    this.retainLease = params.retainWorker();
-    params.lifecycleSignal.addEventListener("abort", () => this.stop(), { once: true });
-
-    return { port: this.port, secret: this.secret };
-  }
-
-  stop(): void {
-    if (this.server) {
-      try {
-        this.server.close();
-        this.server.closeAllConnections?.();
-      } catch {
-        // Ignore close errors.
-      }
-      this.server = null;
-      this.port = null;
-    }
-    if (this.retainLease) {
-      try {
-        this.retainLease.dispose();
-      } catch {
-        // Ignore lease disposal errors.
-      }
-      this.retainLease = null;
-    }
-    for (const waiters of this.refreshWaiters.values()) {
-      for (const w of waiters) w.resolve(null);
-    }
-    this.refreshWaiters.clear();
-  }
-
-  private resolveAccount(threadId: string | null): HostAccountCredential | null {
-    const override = threadId ? this.snapshot.threadOverrides[threadId] : undefined;
-    if (override === "native") return null;
-    const targetId = override ?? this.snapshot.activeAccountId;
-    if (!targetId) return null;
-    return this.snapshot.accounts.find((a) => a.id === targetId) ?? null;
-  }
-
-  private async requestTokenRefresh(
-    account: HostAccountCredential,
-  ): Promise<HostAccountCredential | null> {
-    if (!this.emitSignal) return account;
-    const prevToken = account.accessToken;
-
-    const waitPromise = new Promise<HostAccountCredential | null>((resolve) => {
-      let set = this.refreshWaiters.get(account.id);
-      if (!set) {
-        set = new Set();
-        this.refreshWaiters.set(account.id, set);
-      }
-      const entry = {
-        prevToken,
-        resolve: (updated: HostAccountCredential | null) => {
-          clearTimeout(timer);
-          resolve(updated);
-        },
+function readActiveMarker(dataDir: string): ActiveAccountMarker | null {
+  const path = activeMarkerPath(dataDir);
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<ActiveAccountMarker>;
+    if (parsed && typeof parsed.accountId === "string" && parsed.accountId.length > 0) {
+      return {
+        accountId: parsed.accountId,
+        email: typeof parsed.email === "string" ? parsed.email : null,
+        appliedAt: typeof parsed.appliedAt === "string" ? parsed.appliedAt : new Date().toISOString(),
       };
-      const timer = setTimeout(() => {
-        set?.delete(entry);
-        if (set && set.size === 0) this.refreshWaiters.delete(account.id);
-        resolve(this.snapshot.accounts.find((a) => a.id === account.id) ?? null);
-      }, TOKEN_REFRESH_WAIT_TIMEOUT_MS);
-      set.add(entry);
-    });
-
-    void this.emitSignal("tokenRefreshNeeded", { accountId: account.id }).catch(() => {});
-    return waitPromise;
+    }
+  } catch {
+    // Ignore corrupt marker.
   }
+  return null;
+}
 
-  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    const rawUrl = req.url ?? "/";
-    const route = parseProxyRoute(rawUrl, this.secret);
-    if (!route) {
-      res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Forbidden" }));
-      return;
+function cleanupPendingLogin(): void {
+  const current = pendingLogin;
+  if (!current) return;
+  pendingLogin = null;
+  clearTimeout(current.ttlTimer);
+  current.lifecycleSignal.removeEventListener("abort", current.onLifecycleAbort);
+  try {
+    if (!current.exited && !current.proc.killed) {
+      current.proc.kill("SIGTERM");
     }
-
-    try {
-      const bodyChunks: Buffer[] = [];
-      for await (const chunk of req) {
-        bodyChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      }
-      const rawBody = Buffer.concat(bodyChunks);
-
-      let account = this.resolveAccount(route.threadId);
-      if (account && account.expiresAtMs - Date.now() <= ACCESS_TOKEN_REFRESH_MARGIN_MS) {
-        const refreshed = await this.requestTokenRefresh(account);
-        if (refreshed) account = refreshed;
-      }
-
-      const { body, model } = rewriteRequestJsonBody(
-        rawBody,
-        req.headers["content-type"],
-        account,
-      );
-
-      const baseHeaders: Record<string, string> = {};
-      for (const [k, v] of Object.entries(req.headers)) {
-        const kl = k.toLowerCase();
-        if (["host", "connection", "content-length", "transfer-encoding"].includes(kl)) continue;
-        if (typeof v === "string") baseHeaders[k] = v;
-        else if (Array.isArray(v)) baseHeaders[k] = v.join(", ");
-      }
-
-      const sendUpstream = async (
-        targetAccount: HostAccountCredential | null,
-      ): Promise<Response> => {
-        const headers = { ...baseHeaders };
-        if (targetAccount) {
-          for (const key of Object.keys(headers)) {
-            if (key.toLowerCase() === "authorization") delete headers[key];
-          }
-          headers["Authorization"] = `Bearer ${targetAccount.accessToken}`;
-        }
-
-        const method = req.method ?? "POST";
-        return fetch(`${CLOUD_CODE_UPSTREAM}${route.upstreamPath}`, {
-          method,
-          headers,
-          body: ["POST", "PUT", "PATCH"].includes(method) ? new Uint8Array(body) : undefined,
-        });
-      };
-
-      let upstreamRes = await sendUpstream(account);
-      if (account && upstreamRes.status === 401) {
-        try {
-          await upstreamRes.arrayBuffer();
-        } catch {
-          // Drain body before retrying.
-        }
-        const refreshed = await this.requestTokenRefresh(account);
-        if (refreshed) {
-          account = refreshed;
-          upstreamRes = await sendUpstream(account);
-        }
-      }
-
-      const outHeaders: Record<string, string> = {};
-      upstreamRes.headers.forEach((v, k) => {
-        const kl = k.toLowerCase();
-        if (["transfer-encoding", "connection", "content-encoding", "content-length"].includes(kl)) {
-          return;
-        }
-        outHeaders[k] = v;
-      });
-
-      const ctype = upstreamRes.headers.get("content-type") ?? "";
-      const isStream =
-        ctype.toLowerCase().includes("text/event-stream") ||
-        route.upstreamPath.includes("alt=sse");
-
-      const reportTelemetry = (discoveredProjectId: string | null) => {
-        if (!this.emitSignal) return;
-        void this.emitSignal("requestRecorded", {
-          at: new Date().toISOString(),
-          threadId: route.threadId,
-          accountId: account?.id ?? null,
-          accountEmail: account?.email ?? null,
-          path: route.upstreamPath.split("?")[0] ?? route.upstreamPath,
-          model,
-          status: upstreamRes.status,
-          discoveredProjectId,
-        }).catch(() => {});
-      };
-
-      if (isStream && upstreamRes.body) {
-        reportTelemetry(null);
-        res.writeHead(upstreamRes.status, outHeaders);
-        const reader = upstreamRes.body.getReader();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) res.write(value);
-          }
-        } finally {
-          reader.releaseLock();
-        }
-        res.end();
-        return;
-      }
-
-      const respBuf = Buffer.from(await upstreamRes.arrayBuffer());
-      let discoveredProjectId: string | null = null;
-      if (
-        account &&
-        upstreamRes.ok &&
-        route.upstreamPath.startsWith("/v1internal:loadCodeAssist")
-      ) {
-        const discovered = extractProjectFromLoadCodeAssist(respBuf);
-        if (discovered && discovered !== account.projectId) {
-          discoveredProjectId = discovered;
-        }
-      }
-      reportTelemetry(discoveredProjectId);
-
-      outHeaders["content-length"] = String(respBuf.length);
-      res.writeHead(upstreamRes.status, outHeaders);
-      res.end(respBuf);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (!res.headersSent) {
-        res.writeHead(502, { "Content-Type": "application/json" });
-      }
-      res.end(JSON.stringify({ error: { code: 502, message: `agy-pool host proxy error: ${msg}` } }));
-    }
+  } catch {
+    // Ignore kill errors.
+  }
+  try {
+    rmSync(current.tempHome, { recursive: true, force: true });
+  } catch {
+    // Ignore cleanup errors.
+  }
+  try {
+    current.retainLease.dispose();
+  } catch {
+    // Ignore lease disposal errors.
   }
 }
 
-const proxy = new HostCloudCodeProxy();
+async function runAgyStatus(
+  agyPath: string,
+  env: NodeJS.ProcessEnv,
+): Promise<{ signedIn: boolean; email: string | null; raw: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(agyPath, ["login", "--status"], {
+      env,
+      timeout: STATUS_TIMEOUT_MS,
+      maxBuffer: 1024 * 1024,
+    });
+    const combined = `${stdout}\n${stderr}`;
+    return { ...parseAgyLoginStatus(combined), raw: combined.trim() };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    const combined = `${e.stdout ?? ""}\n${e.stderr ?? ""}\n${e.message ?? ""}`;
+    return { ...parseAgyLoginStatus(combined), raw: combined.trim() };
+  }
+}
+
+async function runAgyVersion(agyPath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(agyPath, ["--version"], {
+      timeout: 5_000,
+      maxBuffer: 256 * 1024,
+    });
+    const line = stdout.trim().split(/\r?\n/u)[0]?.trim();
+    return line || null;
+  } catch {
+    return null;
+  }
+}
+
+function touchAgyAuthStateAndClearAccountCaches(accountId: string | null): void {
+  const appDataDir = resolveAgyAppDataDir();
+  const cacheDir = join(appDataDir, "cache");
+  for (const staleFile of ["default_project_id.txt", "onboarding.json"]) {
+    try {
+      unlinkSync(join(cacheDir, staleFile));
+    } catch {
+      // Ignore missing cache files.
+    }
+  }
+  const authStatePayload = JSON.stringify({
+    source: "agy-pool",
+    accountId: accountId ?? "native",
+    switchedAt: new Date().toISOString(),
+    nonce: randomBytes(8).toString("hex"),
+  });
+  atomicWriteFile(resolveAgyAuthStatePath(), `${authStatePayload}\n`, 0o600);
+}
+
+function enqueueApply<T>(task: () => Promise<T>): Promise<T> {
+  const next = applyQueue.then(task, task);
+  applyQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
   handlers: {
-    ensureProxy: async ({ snapshot, preferredPort, secret }, context) => {
-      proxy.updateSnapshot(snapshot);
-      return proxy.ensureStarted({
-        preferredPort,
-        secret,
-        retainWorker: () => context.experimental_retainWorker(),
-        emitSignal: (name, payload) => context.experimental_emitSignal(name, payload),
+    probe: async (_input, context) => {
+      const agyPath = findAgyBinary();
+      const agyVersion = agyPath ? await runAgyVersion(agyPath) : null;
+      const marker = readActiveMarker(context.experimental_paths.dataDir);
+      return {
+        agyFound: agyPath !== null,
+        agyPath,
+        agyVersion,
+        activeAccountId: marker?.accountId ?? null,
+      };
+    },
+
+    importNativeToken: async () => {
+      const agyPath = findAgyBinary();
+      if (!agyPath) {
+        throw new Error("Antigravity CLI (`agy`) not found on this host.");
+      }
+      const tokenPath = resolveAgyTokenPath();
+      if (!existsSync(tokenPath)) {
+        throw new Error(
+          "No file-backed `agy` token found at ~/.gemini/antigravity-cli/antigravity-oauth-token. " +
+            "Use 'Add Google account' to sign in directly.",
+        );
+      }
+      const tokenBuf = readFileSync(tokenPath);
+      if (tokenBuf.length === 0) {
+        throw new Error("Existing `agy` token file is empty. Use 'Add Google account' instead.");
+      }
+      const status = await runAgyStatus(agyPath, {
+        ...process.env,
+        [AGY_FORCE_FILE_TOKEN_ENV]: "1",
+      });
+      if (!status.signedIn) {
+        throw new Error(
+          `Existing file token is not signed in (${status.raw || "run 'agy login'"}). Use 'Add Google account' instead.`,
+        );
+      }
+      return {
+        email: status.email ?? "unknown@google",
+        tokenBase64: tokenBuf.toString("base64"),
+      };
+    },
+
+    loginStart: async ({ loginId }, context) => {
+      const agyPath = findAgyBinary();
+      if (!agyPath) {
+        throw new Error("Antigravity CLI (`agy`) not found on this host.");
+      }
+
+      cleanupPendingLogin();
+
+      const tempHome = join(context.experimental_paths.tempDir, `login-${randomUUID().slice(0, 8)}`);
+      mkdirSync(tempHome, { recursive: true, mode: 0o700 });
+
+      const proc = spawn(agyPath, ["login", "--no-browser"], {
+        env: isolatedAgyEnv(tempHome),
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      proc.stdin?.on("error", () => {
+        // Ignore EPIPE if child exits before stdin closes.
+      });
+
+      const retainLease = context.experimental_retainWorker();
+      const ttlTimer = setTimeout(() => {
+        if (pendingLogin?.loginId === loginId) {
+          cleanupPendingLogin();
+        }
+      }, LOGIN_SESSION_TTL_MS);
+      ttlTimer.unref?.();
+
+      const onLifecycleAbort = () => cleanupPendingLogin();
+      const session: PendingLoginProcess = {
+        loginId,
+        agyPath,
+        tempHome,
+        proc,
+        output: "",
+        stderr: "",
+        exited: false,
+        exitCode: null,
+        retainLease,
+        ttlTimer,
         lifecycleSignal: context.lifecycle.signal,
+        onLifecycleAbort,
+      };
+      pendingLogin = session;
+
+      context.lifecycle.signal.addEventListener("abort", onLifecycleAbort, {
+        once: true,
+      });
+
+      const authUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn();
+        };
+
+        const timer = setTimeout(() => {
+          finish(() => {
+            cleanupPendingLogin();
+            rejectUrl(
+              new Error(
+                `Timed out waiting for \`agy login --no-browser\` sign-in link. Output: ${(session.output + " " + session.stderr).trim().slice(0, 200)}`,
+              ),
+            );
+          });
+        }, LOGIN_START_TIMEOUT_MS);
+
+        const checkOutput = () => {
+          const url = extractAuthUrlFromLoginOutput(`${session.output}\n${session.stderr}`);
+          if (url) {
+            finish(() => resolveUrl(url));
+          }
+        };
+
+        proc.stdout?.on("data", (chunk: Buffer | string) => {
+          session.output += chunk.toString();
+          checkOutput();
+        });
+        proc.stderr?.on("data", (chunk: Buffer | string) => {
+          session.stderr += chunk.toString();
+          checkOutput();
+        });
+        proc.once("error", (err) => {
+          session.exited = true;
+          finish(() => {
+            cleanupPendingLogin();
+            rejectUrl(new Error(`Could not run \`agy login --no-browser\`: ${err.message}`));
+          });
+        });
+        proc.once("close", (code) => {
+          session.exited = true;
+          session.exitCode = code;
+          finish(() => {
+            const detail = (session.stderr || session.output).trim().slice(0, 300);
+            cleanupPendingLogin();
+            rejectUrl(
+              new Error(
+                `\`agy login --no-browser\` exited early (code ${code ?? "unknown"})${detail ? `: ${detail}` : ""}`,
+              ),
+            );
+          });
+        });
+      });
+
+      return { loginId, authUrl };
+    },
+
+    loginComplete: async ({ loginId, codeOrUrl }) => {
+      const session = pendingLogin;
+      if (!session || session.loginId !== loginId) {
+        throw new Error("Sign-in session expired or was cancelled. Click 'Add Google account' again.");
+      }
+      if (session.exited) {
+        const detail = (session.stderr || session.output).trim().slice(0, 300);
+        cleanupPendingLogin();
+        throw new Error(
+          `Sign-in process already ended${detail ? `: ${detail}` : ""}. Start sign-in again.`,
+        );
+      }
+
+      const cleanedInput = normalizeLoginCodeInput(codeOrUrl);
+      const { agyPath, tempHome, proc } = session;
+      clearTimeout(session.ttlTimer);
+
+      try {
+        await new Promise<void>((resolveExit, rejectExit) => {
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            fn();
+          };
+
+          const timer = setTimeout(() => {
+            finish(() => rejectExit(new Error("Timed out waiting for `agy login` to complete.")));
+          }, LOGIN_COMPLETE_TIMEOUT_MS);
+
+          proc.once("error", (err) => {
+            session.exited = true;
+            finish(() => rejectExit(err));
+          });
+          proc.once("close", (code) => {
+            session.exited = true;
+            session.exitCode = code;
+            if (code === 0) {
+              finish(() => resolveExit());
+            } else {
+              const detail = (session.stderr || session.output).trim().slice(0, 300);
+              finish(() =>
+                rejectExit(
+                  new Error(
+                    `Google sign-in failed (exit ${code ?? "unknown"})${detail ? `: ${detail}` : ""}`,
+                  ),
+                ),
+              );
+            }
+          });
+
+          proc.stdin?.write(`${cleanedInput}\n`);
+          proc.stdin?.end();
+        });
+
+        const tokenPath = resolveAgyTokenPath(tempHome);
+        if (!existsSync(tokenPath)) {
+          throw new Error(
+            "`agy login` finished without writing an OAuth token file. Ensure `agy` is up to date.",
+          );
+        }
+        const tokenBuf = readFileSync(tokenPath);
+        if (tokenBuf.length === 0) {
+          throw new Error("`agy login` wrote an empty OAuth token file.");
+        }
+
+        const status = await runAgyStatus(agyPath, isolatedAgyEnv(tempHome));
+        return {
+          email: status.email ?? "unknown@google",
+          tokenBase64: tokenBuf.toString("base64"),
+        };
+      } finally {
+        cleanupPendingLogin();
+      }
+    },
+
+    loginCancel: async ({ loginId }) => {
+      if (!pendingLogin) return { cancelled: false };
+      if (loginId && pendingLogin.loginId !== loginId) return { cancelled: false };
+      cleanupPendingLogin();
+      return { cancelled: true };
+    },
+
+    applyAccount: async ({ accountId, email, tokenBase64 }, context) => {
+      return enqueueApply(async () => {
+        const dataDir = context.experimental_paths.dataDir;
+        const tokenPath = resolveAgyTokenPath(homedir());
+        const backupPath = nativeBackupPath(dataDir);
+        const markerPath = activeMarkerPath(dataDir);
+        const prevMarker = readActiveMarker(dataDir);
+
+        let previousAccountId: string | null = null;
+        let previousAppliedAt: string | null = null;
+        let previousTokenBase64: string | null = null;
+        let currentDiskBuf: Buffer | null = null;
+
+        if (existsSync(tokenPath)) {
+          try {
+            const buf = readFileSync(tokenPath);
+            if (buf.length > 0) currentDiskBuf = buf;
+          } catch {
+            // Non-fatal if unreadable.
+          }
+        }
+
+        // Only capture the prior disk token when switching away from a different pooled account
+        // (never overwrite a freshly re-authenticated token for the same accountId).
+        if (prevMarker && prevMarker.accountId !== accountId && currentDiskBuf) {
+          previousAccountId = prevMarker.accountId;
+          previousAppliedAt = prevMarker.appliedAt;
+          previousTokenBase64 = currentDiskBuf.toString("base64");
+        }
+
+        if (accountId && tokenBase64) {
+          const nextBuf = Buffer.from(tokenBase64, "base64");
+          if (nextBuf.length === 0) {
+            throw new Error("Refusing to write empty token file.");
+          }
+
+          // No-op if the exact same account and identical token bytes are already applied:
+          // avoids unnecessary antigravity-plus worker recycles.
+          if (prevMarker?.accountId === accountId && currentDiskBuf?.equals(nextBuf)) {
+            return {
+              appliedAccountId: accountId,
+              previousAccountId: null,
+              previousAppliedAt: null,
+              previousTokenBase64: null,
+            };
+          }
+
+          // Back up original native file token once before our first pool overwrite (critical on Linux).
+          // Fail loudly if the backup fails so we never silently destroy the user's native login.
+          if (!prevMarker && currentDiskBuf && !existsSync(backupPath)) {
+            atomicWriteFile(backupPath, currentDiskBuf, 0o600);
+          }
+
+          atomicWriteFile(tokenPath, nextBuf, 0o600);
+          touchAgyAuthStateAndClearAccountCaches(accountId);
+          atomicWriteFile(
+            markerPath,
+            `${JSON.stringify({ accountId, email, appliedAt: new Date().toISOString() }, null, 2)}\n`,
+            0o600,
+          );
+          return {
+            appliedAccountId: accountId,
+            previousAccountId,
+            previousAppliedAt,
+            previousTokenBase64,
+          };
+        }
+
+        // Switching back to native agy login.
+        const hasBackup = existsSync(backupPath);
+        if (!prevMarker && !hasBackup) {
+          return {
+            appliedAccountId: null,
+            previousAccountId: null,
+            previousAppliedAt: null,
+            previousTokenBase64: null,
+          };
+        }
+
+        if (hasBackup) {
+          const backupBuf = readFileSync(backupPath);
+          if (backupBuf.length > 0) {
+            atomicWriteFile(tokenPath, backupBuf, 0o600);
+          }
+          unlinkSync(backupPath);
+        } else if (prevMarker) {
+          // No prior native file existed before pool activation (e.g. macOS Keychain-only or fresh Linux host):
+          // remove the pooled token file so it neither stays active nor poisons future native backups.
+          try {
+            unlinkSync(tokenPath);
+          } catch {
+            // Ignore ENOENT.
+          }
+        }
+        try {
+          unlinkSync(markerPath);
+        } catch {
+          // Ignore missing marker.
+        }
+        touchAgyAuthStateAndClearAccountCaches(null);
+        return {
+          appliedAccountId: null,
+          previousAccountId,
+          previousAppliedAt,
+          previousTokenBase64,
+        };
       });
     },
-    syncCredentials: async ({ snapshot }) => {
-      proxy.updateSnapshot(snapshot);
-      return { ok: proxy.isListening() };
+
+    fetchQuota: async ({ tokenBase64 }, context) => {
+      const fetchedAt = new Date().toISOString();
+      const agyPath = findAgyBinary();
+      if (!agyPath) {
+        return {
+          fetchedAt,
+          buckets: [],
+          error: "Antigravity CLI (`agy`) not found on host",
+          authExpired: false,
+          updatedTokenBase64: null,
+        };
+      }
+
+      const tempHome = join(context.experimental_paths.tempDir, `quota-${randomUUID().slice(0, 8)}`);
+      const tokenPath = resolveAgyTokenPath(tempHome);
+      const originalBuf = Buffer.from(tokenBase64, "base64");
+
+      try {
+        mkdirSync(tempHome, { recursive: true, mode: 0o700 });
+        atomicWriteFile(tokenPath, originalBuf, 0o600);
+
+        const { stdout } = await execFileAsync(agyPath, ["usage", "--json"], {
+          env: isolatedAgyEnv(tempHome),
+          timeout: QUOTA_TIMEOUT_MS,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+
+        const parsed = parseAgyUsageJson(stdout, fetchedAt);
+
+        let updatedTokenBase64: string | null = null;
+        if (existsSync(tokenPath)) {
+          const afterBuf = readFileSync(tokenPath);
+          if (afterBuf.length > 0 && !afterBuf.equals(originalBuf)) {
+            updatedTokenBase64 = afterBuf.toString("base64");
+          }
+        }
+
+        const authExpired = Boolean(
+          parsed.error && /sign in|unauthenticated|expired/iu.test(parsed.error),
+        );
+        return {
+          fetchedAt: parsed.fetchedAt,
+          buckets: parsed.buckets,
+          error: parsed.error,
+          authExpired,
+          updatedTokenBase64,
+        };
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string; message?: string };
+        const combined = `${e.stderr ?? ""}\n${e.stdout ?? ""}\n${e.message ?? ""}`;
+        const friendly = classifyAgyError(combined);
+        const authExpired = /sign-in expired|not signed in|please sign in|unauthenticated|invalid_grant/iu.test(
+          `${friendly} ${combined}`,
+        );
+        return {
+          fetchedAt,
+          buckets: [],
+          error: friendly,
+          authExpired,
+          updatedTokenBase64: null,
+        };
+      } finally {
+        try {
+          rmSync(tempHome, { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
     },
   },
   dispose: async () => {
-    proxy.stop();
+    cleanupPendingLogin();
   },
 });

@@ -1,77 +1,110 @@
 import { defineRpcContract, type ExperimentalHostSignals } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-export const hostAccountCredentialSchema = z
-  .object({
-    id: z.string(),
-    email: z.string(),
-    projectId: z.string().nullable(),
-    accessToken: z.string(),
-    expiresAtMs: z.number(),
-  })
-  .strict();
-
-export const hostCredentialsSnapshotSchema = z
-  .object({
-    activeAccountId: z.string().nullable(),
-    threadOverrides: z.record(z.string(), z.string()),
-    accounts: z.array(hostAccountCredentialSchema),
-  })
-  .strict();
-
-export type HostAccountCredential = z.infer<typeof hostAccountCredentialSchema>;
-export type HostCredentialsSnapshot = z.infer<typeof hostCredentialsSnapshotSchema>;
+export const quotaBucketSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  window: z.enum(["5h", "7d", "other"]),
+  usedPercent: z.number(),
+  remainingFraction: z.number(),
+  resetsAt: z.string().nullable(),
+});
 
 export const hostContract = defineRpcContract({
-  ensureProxy: {
-    input: z
-      .object({
-        snapshot: hostCredentialsSnapshotSchema,
-        preferredPort: z.number().int().min(1).max(65535).optional(),
-        secret: z.string().min(16).optional(),
-      })
-      .strict(),
+  probe: {
+    input: z.object({}).strict(),
     output: z
       .object({
-        port: z.number(),
-        secret: z.string(),
+        agyFound: z.boolean(),
+        agyPath: z.string().nullable(),
+        agyVersion: z.string().nullable(),
+        activeAccountId: z.string().nullable(),
+      })
+      .strict(),
+    experimental_retryable: true,
+  },
+  importNativeToken: {
+    input: z.object({}).strict(),
+    output: z
+      .object({
+        email: z.string(),
+        tokenBase64: z.string().min(1),
       })
       .strict(),
   },
-  syncCredentials: {
+  loginStart: {
     input: z
       .object({
-        snapshot: hostCredentialsSnapshotSchema,
+        loginId: z.string().min(1),
       })
       .strict(),
     output: z
       .object({
-        ok: z.boolean(),
+        loginId: z.string(),
+        authUrl: z.string().url(),
       })
       .strict(),
+  },
+  loginComplete: {
+    input: z
+      .object({
+        loginId: z.string().min(1),
+        codeOrUrl: z.string().min(1),
+      })
+      .strict(),
+    output: z
+      .object({
+        email: z.string(),
+        tokenBase64: z.string().min(1),
+      })
+      .strict(),
+  },
+  loginCancel: {
+    input: z
+      .object({
+        loginId: z.string().min(1).optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        cancelled: z.boolean(),
+      })
+      .strict(),
+  },
+  applyAccount: {
+    input: z
+      .object({
+        accountId: z.string().nullable(),
+        email: z.string().nullable(),
+        tokenBase64: z.string().min(1).nullable(),
+      })
+      .strict(),
+    output: z
+      .object({
+        appliedAccountId: z.string().nullable(),
+        previousAccountId: z.string().nullable(),
+        previousAppliedAt: z.string().nullable(),
+        previousTokenBase64: z.string().nullable(),
+      })
+      .strict(),
+  },
+  fetchQuota: {
+    input: z
+      .object({
+        tokenBase64: z.string().min(1),
+      })
+      .strict(),
+    output: z
+      .object({
+        fetchedAt: z.string(),
+        buckets: z.array(quotaBucketSchema),
+        error: z.string().nullable(),
+        authExpired: z.boolean(),
+        updatedTokenBase64: z.string().nullable(),
+      })
+      .strict(),
+    experimental_retryable: true,
   },
 });
 
-export const hostSignals = {
-  tokenRefreshNeeded: {
-    payload: z
-      .object({
-        accountId: z.string(),
-      })
-      .strict(),
-  },
-  requestRecorded: {
-    payload: z
-      .object({
-        at: z.string(),
-        threadId: z.string().nullable(),
-        accountId: z.string().nullable(),
-        accountEmail: z.string().nullable(),
-        path: z.string(),
-        model: z.string().nullable(),
-        status: z.number(),
-        discoveredProjectId: z.string().nullable(),
-      })
-      .strict(),
-  },
-} satisfies ExperimentalHostSignals;
+export const hostSignals = {} satisfies ExperimentalHostSignals;
